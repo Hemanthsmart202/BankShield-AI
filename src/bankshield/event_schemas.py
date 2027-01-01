@@ -73,15 +73,14 @@ class SecurityEvent(BaseModel):
         Field(min_length=1, max_length=64),
     ]
 
-    evidence_refs: Annotated[
-        list[Annotated[str, Field(min_length=1, max_length=128)]],
-        Field(max_length=20),
-    ] = Field(default_factory=list)
+    evidence_refs: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
+        default_factory=list, max_length=20
+    )
 
-    attributes: Annotated[
-        dict[AttributeKey, AttributeValue],
-        Field(max_length=50),
-    ] = Field(default_factory=dict)
+    attributes: dict[
+        AttributeKey,
+        AttributeValue,
+    ] = Field(default_factory=dict, max_length=50)
 
     @field_validator("observed_at", "received_at")
     @classmethod

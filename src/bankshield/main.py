@@ -10,6 +10,7 @@ from bankshield.authentication import (
     AuthenticationError,
     MultiTenantAuthenticator,
 )
+from bankshield.config import get_settings
 from bankshield.event_ingestion import (
     EventConflictError,
     EventStoreCapacityError,
@@ -20,6 +21,7 @@ from bankshield.event_ingestion import (
 from bankshield.event_schemas import SecurityEvent
 from bankshield.schemas import TransactionRequest
 from bankshield.security_middleware import SecurityHeadersMiddleware
+from bankshield.storage import SQLiteEventStore
 
 api_key_header = APIKeyHeader(
     name="X-API-Key",
@@ -29,7 +31,7 @@ api_key_header = APIKeyHeader(
 
 def create_app(
     authenticator: MultiTenantAuthenticator | None = None,
-    event_store: InMemoryEventStore | None = None,
+    event_store: InMemoryEventStore | SQLiteEventStore | None = None,
 ) -> FastAPI:
     application = FastAPI(
         title="BankShield AI",
@@ -42,8 +44,12 @@ def create_app(
     application.state.authenticator = (
         authenticator if authenticator is not None else MultiTenantAuthenticator()
     )
+    settings = get_settings()
+
     application.state.event_store = (
-        event_store if event_store is not None else InMemoryEventStore()
+        event_store
+        if event_store is not None
+        else SQLiteEventStore(settings.database_path)
     )
 
     async def authenticate_source(
