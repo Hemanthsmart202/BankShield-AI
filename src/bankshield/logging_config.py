@@ -1,5 +1,7 @@
 import logging
 import os
+
+
 def configure_logging() -> None:
     log_level = os.getenv("BANKSHIELD_LOG_LEVEL", "INFO").upper()
 

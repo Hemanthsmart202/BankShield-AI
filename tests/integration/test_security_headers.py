@@ -3,7 +3,6 @@ from fastapi.testclient import TestClient
 
 from bankshield.main import app
 
-
 client = TestClient(app)
 
 

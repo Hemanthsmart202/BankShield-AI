@@ -3,6 +3,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
+
 class TransactionRequest(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
