@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 from threading import Lock
 from typing import Literal
 
@@ -52,6 +53,44 @@ class IngestionResult:
 
 class InMemoryEventStore:
     """Development-only event store with tenant-scoped event IDs."""
+
+    def list_events(
+        self,
+        tenant_id: str,
+        source_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        severity: str | None = None,
+        from_date: datetime | None = None,
+        to_date: datetime | None = None,
+    ) -> tuple[list[SecurityEvent], int]:
+        """Return paginated events scoped to one tenant and source."""
+
+        if limit < 1 or limit > 100:
+            raise ValueError("Limit must be between 1 and 100")
+        if offset < 0:
+            raise ValueError("Offset cannot be negative")
+
+        with self._lock:
+            matching_events = [
+                event
+                for (stored_tenant_id, _), event in self._events.items()
+                if stored_tenant_id == tenant_id
+                and event.source_id == source_id
+                and (severity is None or event.severity == severity)
+                and (from_date is None or event.observed_at >= from_date)
+                and (to_date is None or event.observed_at <= to_date)
+            ]
+
+            matching_events.sort(
+                key=lambda event: (event.observed_at, event.event_id),
+                reverse=True,
+            )
+
+            total = len(matching_events)
+            page = matching_events[offset : offset + limit]
+
+            return [event.model_copy(deep=True) for event in page], total
 
     def __init__(self, max_events: int = 10_000) -> None:
         if max_events < 1:

@@ -179,3 +179,183 @@ def test_modifying_returned_event_does_not_change_stored_event():
 
     assert duplicate_result.status == "duplicate"
     assert duplicate_result.event.description == "Synthetic firewall security event"
+
+
+def test_list_events_returns_events_for_authenticated_tenant_and_source():
+    store = InMemoryEventStore()
+    event = make_event()
+
+    store.ingest(event, make_context())
+
+    events, total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+
+    assert total == 1
+    assert len(events) == 1
+    assert events[0].event_id == "evt-test-0001"
+    assert events[0].description == "Synthetic firewall security event"
+
+
+def test_list_events_does_not_return_events_from_another_tenant():
+    store = InMemoryEventStore()
+
+    store.ingest(
+        make_event(),
+        make_context(tenant_id="bank-test-01"),
+    )
+
+    events, total = store.list_events(
+        tenant_id="bank-test-02",
+        source_id="synthetic-firewall-01",
+    )
+
+    assert total == 0
+    assert events == []
+
+
+def test_list_events_does_not_return_events_from_another_source():
+    store = InMemoryEventStore()
+
+    store.ingest(
+        make_event(),
+        make_context(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+
+    events, total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-02",
+    )
+
+    assert total == 0
+    assert events == []
+
+
+def test_list_events_filters_by_severity():
+    store = InMemoryEventStore()
+
+    high_event = make_event("evt-high")
+    low_event = high_event.model_copy(
+        update={
+            "event_id": "evt-low",
+            "severity": "low",
+        }
+    )
+
+    context = make_context()
+
+    store.ingest(high_event, context)
+    store.ingest(low_event, context)
+
+    events, total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+        severity="high",
+    )
+
+    assert total == 1
+    assert len(events) == 1
+    assert events[0].event_id == "evt-high"
+    assert events[0].severity == "high"
+
+
+def test_list_events_filters_by_observed_date_range():
+    store = InMemoryEventStore()
+    context = make_context()
+
+    earlier_event = make_event("evt-earlier")
+    earlier_event.observed_at = datetime(2026, 12, 31, 10, 0, tzinfo=UTC)
+
+    target_event = make_event("evt-target")
+    target_event.observed_at = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+
+    later_event = make_event("evt-later")
+    later_event.observed_at = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+
+    store.ingest(earlier_event, context)
+    store.ingest(target_event, context)
+    store.ingest(later_event, context)
+
+    events, total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+        from_date=datetime(2027, 1, 1, 0, 0, tzinfo=UTC),
+        to_date=datetime(2027, 1, 1, 23, 59, tzinfo=UTC),
+    )
+
+    assert total == 1
+    assert len(events) == 1
+    assert events[0].event_id == "evt-target"
+
+
+def test_list_events_supports_pagination():
+    store = InMemoryEventStore()
+    context = make_context()
+
+    for number in range(1, 4):
+        store.ingest(make_event(f"evt-page-{number}"), context)
+
+    events, total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+        limit=2,
+        offset=1,
+    )
+
+    assert total == 3
+    assert len(events) == 2
+    assert [event.event_id for event in events] == [
+        "evt-page-2",
+        "evt-page-1",
+    ]
+
+
+def test_list_events_returns_newest_events_first():
+    store = InMemoryEventStore()
+    context = make_context()
+
+    older_event = make_event("evt-older")
+    older_event.observed_at = datetime(2026, 12, 31, 10, 0, tzinfo=UTC)
+
+    newer_event = make_event("evt-newer")
+    newer_event.observed_at = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+
+    store.ingest(older_event, context)
+    store.ingest(newer_event, context)
+
+    events, total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+
+    assert total == 2
+    assert [event.event_id for event in events] == [
+        "evt-newer",
+        "evt-older",
+    ]
+
+
+def test_modifying_listed_event_does_not_change_stored_event():
+    store = InMemoryEventStore()
+    store.ingest(make_event(), make_context())
+
+    events, total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+
+    assert total == 1
+
+    events[0].description = "Modified by caller"
+
+    stored_events, stored_total = store.list_events(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+
+    assert stored_total == 1
+    assert stored_events[0].description == "Synthetic firewall security event"

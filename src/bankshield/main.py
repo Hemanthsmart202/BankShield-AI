@@ -1,7 +1,7 @@
-from datetime import datetime
-from typing import Annotated, Any
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.security import APIKeyHeader
 from pydantic import ValidationError
 
@@ -159,6 +159,65 @@ def create_app(
         return {
             "status": result.status,
             "event_id": result.event.event_id,
+        }
+
+    @application.get("/api/v1/security/events")
+    def retrieve_security_events(
+        source: Annotated[
+            AuthenticatedSource,
+            Depends(authenticate_source),
+        ],
+        limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        severity: Literal[
+            "informational",
+            "low",
+            "medium",
+            "high",
+            "critical",
+        ]
+        | None = None,
+        from_date: datetime | None = None,
+        to_date: datetime | None = None,
+    ):
+        if from_date is not None and (
+            from_date.tzinfo is None
+            or from_date.utcoffset() != UTC.utcoffset(from_date)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="from_date must use UTC timezone",
+            )
+
+        if to_date is not None and (
+            to_date.tzinfo is None or to_date.utcoffset() != UTC.utcoffset(to_date)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="to_date must use UTC timezone",
+            )
+
+        if from_date is not None and to_date is not None and from_date > to_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="from_date cannot be later than to_date",
+            )
+
+        events, total = application.state.event_store.list_events(
+            tenant_id=source.tenant_id,
+            source_id=source.source_id,
+            limit=limit,
+            offset=offset,
+            severity=severity,
+            from_date=from_date,
+            to_date=to_date,
+        )
+
+        return {
+            "events": [event.model_dump(mode="json") for event in events],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
         }
 
     return application

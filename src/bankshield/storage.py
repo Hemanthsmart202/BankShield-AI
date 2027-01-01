@@ -3,6 +3,7 @@ import os
 import sqlite3
 import stat
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 from bankshield.event_ingestion import (
@@ -168,3 +169,56 @@ class SQLiteEventStore:
             ).fetchone()
 
         return int(row[0])
+
+    def list_events(
+        self,
+        tenant_id: str,
+        source_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        severity: str | None = None,
+        from_date: datetime | None = None,
+        to_date: datetime | None = None,
+    ) -> tuple[list[SecurityEvent], int]:
+        """Return paginated events scoped to one tenant and source."""
+
+        if limit < 1 or limit > 100:
+            raise ValueError("Limit must be between 1 and 100")
+        if offset < 0:
+            raise ValueError("Offset cannot be negative")
+
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT event_json
+                FROM security_events
+                WHERE tenant_id = ? AND source_id = ?
+                """,
+                (tenant_id, source_id),
+            ).fetchall()
+
+        matching_events = []
+
+        for row in rows:
+            event = SecurityEvent.model_validate_json(row["event_json"])
+
+            if severity is not None and event.severity != severity:
+                continue
+
+            if from_date is not None and event.observed_at < from_date:
+                continue
+
+            if to_date is not None and event.observed_at > to_date:
+                continue
+
+            matching_events.append(event)
+
+        matching_events.sort(
+            key=lambda event: (event.observed_at, event.event_id),
+            reverse=True,
+        )
+
+        total = len(matching_events)
+        page = matching_events[offset : offset + limit]
+
+        return [event.model_copy(deep=True) for event in page], total
