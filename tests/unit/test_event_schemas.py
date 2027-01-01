@@ -65,7 +65,12 @@ def test_non_utc_timestamp_rejected():
 
     data = valid_security_event().model_dump()
     data["observed_at"] = datetime(
-        2027, 1, 1, 12, 0, 0,
+        2027,
+        1,
+        1,
+        12,
+        0,
+        0,
         tzinfo=timezone(timedelta(hours=4)),
     )
 
@@ -80,6 +85,7 @@ def test_unexpected_fields_rejected():
     with pytest.raises(ValidationError):
         SecurityEvent.model_validate(data)
 
+
 def test_more_than_20_evidence_refs_rejected():
     data = valid_security_event().model_dump()
     data["evidence_refs"] = [f"evidence-{i}" for i in range(21)]
@@ -90,10 +96,7 @@ def test_more_than_20_evidence_refs_rejected():
 
 def test_more_than_50_attributes_rejected():
     data = valid_security_event().model_dump()
-    data["attributes"] = {
-        f"attribute-{i}": f"value-{i}"
-        for i in range(51)
-    }
+    data["attributes"] = {f"attribute-{i}": f"value-{i}" for i in range(51)}
 
     with pytest.raises(ValidationError):
         SecurityEvent.model_validate(data)

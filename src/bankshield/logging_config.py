@@ -9,12 +9,9 @@ def configure_logging() -> None:
 
     logging.basicConfig(
         level=numeric_level,
-        format=(
-            "%(asctime)s | %(levelname)s | "
-            "%(name)s | %(message)s"
-        ),
+        format=("%(asctime)s | %(levelname)s | %(name)s | %(message)s"),
     )
+
 
 def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(name)
-

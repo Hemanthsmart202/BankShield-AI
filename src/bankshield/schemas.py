@@ -16,13 +16,13 @@ class TransactionRequest(BaseModel):
     ]
 
     amount: Annotated[
-    Decimal,
-    Field(
-        gt=Decimal("0"),
-        max_digits=15,
-        decimal_places=2,
-        strict=False,
-    ),
+        Decimal,
+        Field(
+            gt=Decimal("0"),
+            max_digits=15,
+            decimal_places=2,
+            strict=False,
+        ),
     ]
 
     currency: Annotated[

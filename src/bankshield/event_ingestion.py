@@ -1,4 +1,3 @@
-
 from dataclasses import dataclass
 from threading import Lock
 from typing import Literal
@@ -89,9 +88,7 @@ class InMemoryEventStore:
                 )
 
             if len(self._events) >= self._max_events:
-                raise EventStoreCapacityError(
-                    "In-memory event store capacity reached"
-                )
+                raise EventStoreCapacityError("In-memory event store capacity reached")
 
             stored_event = event.model_copy(deep=True)
             self._events[key] = stored_event

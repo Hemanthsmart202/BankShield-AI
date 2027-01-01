@@ -1,4 +1,3 @@
-
 import os
 from dataclasses import dataclass
 
@@ -44,4 +43,3 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
-

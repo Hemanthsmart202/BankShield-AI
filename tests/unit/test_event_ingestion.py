@@ -1,4 +1,3 @@
-
 from datetime import UTC, datetime
 
 import pytest
@@ -122,6 +121,8 @@ def test_empty_tenant_identity_is_rejected():
             tenant_id=" ",
             source_id="synthetic-firewall-01",
         )
+
+
 def test_tenant_identity_with_surrounding_whitespace_is_rejected():
     with pytest.raises(ValueError):
         IngestionContext(
@@ -152,6 +153,8 @@ def test_source_identity_over_128_characters_is_rejected():
             tenant_id="bank-test-01",
             source_id="s" * 129,
         )
+
+
 def test_modifying_original_event_does_not_change_stored_event():
     store = InMemoryEventStore()
     event = make_event()
@@ -175,7 +178,4 @@ def test_modifying_returned_event_does_not_change_stored_event():
     duplicate_result = store.ingest(make_event(), make_context())
 
     assert duplicate_result.status == "duplicate"
-    assert (
-        duplicate_result.event.description
-        == "Synthetic firewall security event"
-    )
+    assert duplicate_result.event.description == "Synthetic firewall security event"

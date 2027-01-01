@@ -43,4 +43,3 @@ def test_non_integer_api_port(monkeypatch):
 
     with pytest.raises(ValueError, match="must be an integer"):
         get_settings()
-

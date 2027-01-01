@@ -19,9 +19,7 @@ AttributeString = Annotated[
     Field(max_length=500),
 ]
 
-AttributeValue = (
-    AttributeString | int | FiniteFloat | bool | None
-)
+AttributeValue = AttributeString | int | FiniteFloat | bool | None
 
 
 class SecurityEvent(BaseModel):

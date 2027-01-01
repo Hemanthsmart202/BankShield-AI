@@ -1,4 +1,3 @@
-
 from fastapi.testclient import TestClient
 
 from bankshield.main import app
@@ -15,10 +14,7 @@ def test_security_headers_present():
     assert response.headers["X-Frame-Options"] == "DENY"
     assert response.headers["Referrer-Policy"] == "no-referrer"
     assert response.headers["Content-Security-Policy"] == (
-        "default-src 'self'; "
-        "frame-ancestors 'none'; "
-        "object-src 'none'; "
-        "base-uri 'self'"
+        "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
     )
     assert response.headers["Permissions-Policy"] == (
         "camera=(), microphone=(), geolocation=()"
