@@ -1,5 +1,7 @@
 import json
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from pathlib import Path
 
@@ -10,6 +12,8 @@ from bankshield.event_ingestion import (
     SourceIdentityMismatchError,
 )
 from bankshield.event_schemas import SecurityEvent
+
+SCHEMA_VERSION = 1
 
 
 class SQLiteEventStore:
@@ -27,9 +31,19 @@ class SQLiteEventStore:
         self.database_path.parent.mkdir(
             parents=True,
             exist_ok=True,
+            mode=0o700,
         )
 
+        directory_mode = stat.S_IMODE(self.database_path.parent.stat().st_mode)
+
+        if directory_mode & 0o077:
+            raise PermissionError(
+                "Database directory permissions must be restricted to the owner"
+            )
+
         self._initialise_database()
+
+        os.chmod(self.database_path, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
@@ -46,17 +60,37 @@ class SQLiteEventStore:
             connection.execute("PRAGMA journal_mode = WAL")
 
             with connection:
-                connection.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS security_events (
-                        tenant_id TEXT NOT NULL,
-                        event_id TEXT NOT NULL,
-                        source_id TEXT NOT NULL,
-                        event_json TEXT NOT NULL,
-                        PRIMARY KEY (tenant_id, event_id)
+                connection.execute("BEGIN IMMEDIATE")
+
+                current_version = connection.execute("PRAGMA user_version").fetchone()[
+                    0
+                ]
+
+                if current_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        "Database schema version is newer than "
+                        "this application supports"
                     )
-                    """
-                )
+
+                if current_version == 0:
+                    connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS security_events (
+                            tenant_id TEXT NOT NULL,
+                            event_id TEXT NOT NULL,
+                            source_id TEXT NOT NULL,
+                            event_json TEXT NOT NULL,
+                            PRIMARY KEY (tenant_id, event_id)
+                        )
+                        """
+                    )
+
+                    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+                elif current_version != SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Unsupported database schema version: {current_version}"
+                    )
 
     def ingest(
         self,
