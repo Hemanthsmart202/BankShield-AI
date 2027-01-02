@@ -369,3 +369,209 @@ def test_audit_log_uses_authenticated_analyst_identity(alert_api):
 
     assert audit_entries is not None
     assert audit_entries.status == "investigating"
+
+
+def test_analyst_can_create_investigation_note(alert_api):
+    response = alert_api["client"].post(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+        headers=headers(alert_api["analyst_one"]),
+        json={
+            "note": "Synthetic firewall event reviewed by analyst.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["actor_id"] == "analyst-one"
+    assert response.json()["tenant_id"] == "bank-test-01"
+    assert response.json()["alert_id"] == "alert-bank-test-01"
+    assert response.json()["note"] == ("Synthetic firewall event reviewed by analyst.")
+    assert response.json()["note_id"]
+    assert response.json()["created_at"]
+
+
+def test_analyst_can_retrieve_investigation_notes(alert_api):
+    alert_id = "alert-bank-test-01"
+
+    create_response = alert_api["client"].post(
+        f"/api/v1/alerts/{alert_id}/notes",
+        headers=headers(alert_api["analyst_one"]),
+        json={
+            "note": "Reviewed the synthetic security event.",
+        },
+    )
+
+    assert create_response.status_code == 200
+
+    response = alert_api["client"].get(
+        f"/api/v1/alerts/{alert_id}/notes",
+        headers=headers(alert_api["analyst_one"]),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert len(response.json()["notes"]) == 1
+    assert (
+        response.json()["notes"][0]["note"] == "Reviewed the synthetic security event."
+    )
+    assert response.json()["notes"][0]["actor_id"] == "analyst-one"
+
+
+def test_analyst_cannot_access_another_tenants_investigation_notes(
+    alert_api,
+):
+    response = alert_api["client"].get(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+        headers=headers(alert_api["analyst_two"]),
+    )
+
+    assert response.status_code == 404
+
+
+def test_analyst_cannot_create_note_for_another_tenant(
+    alert_api,
+):
+    response = alert_api["client"].post(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+        headers=headers(alert_api["analyst_two"]),
+        json={
+            "note": "Attempted cross-tenant investigation.",
+        },
+    )
+
+    assert response.status_code == 404
+
+
+def test_investigation_note_rejects_spoofed_identity(alert_api):
+    response = alert_api["client"].post(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+        headers=headers(alert_api["analyst_one"]),
+        json={
+            "note": "Identity spoofing test.",
+            "actor_id": "admin-one",
+            "tenant_id": "bank-test-02",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_investigation_note_creation_requires_authentication(alert_api):
+    response = alert_api["client"].post(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+        json={
+            "note": "Unauthenticated access test.",
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_investigation_note_retrieval_requires_authentication(alert_api):
+    response = alert_api["client"].get(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+    )
+
+    assert response.status_code == 401
+
+
+def test_adding_investigation_note_does_not_change_alert_status(
+    alert_api,
+):
+    alert_id = "alert-bank-test-01"
+
+    original_alert = alert_api["store"].get_alert(
+        tenant_id="bank-test-01",
+        alert_id=alert_id,
+    )
+
+    response = alert_api["client"].post(
+        f"/api/v1/alerts/{alert_id}/notes",
+        headers=headers(alert_api["analyst_one"]),
+        json={
+            "note": "Reviewed the alert evidence.",
+        },
+    )
+
+    assert response.status_code == 200
+
+    updated_alert = alert_api["store"].get_alert(
+        tenant_id="bank-test-01",
+        alert_id=alert_id,
+    )
+
+    assert updated_alert.status == original_alert.status
+
+
+def test_investigation_note_rejects_whitespace_only_content(alert_api):
+    response = alert_api["client"].post(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+        headers=headers(alert_api["analyst_one"]),
+        json={
+            "note": "   ",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_investigation_note_creation_returns_404_for_missing_alert(
+    alert_api,
+):
+    response = alert_api["client"].post(
+        "/api/v1/alerts/nonexistent-alert/notes",
+        headers=headers(alert_api["analyst_one"]),
+        json={
+            "note": "Testing missing alert handling.",
+        },
+    )
+
+    assert response.status_code == 404
+
+
+def test_investigation_note_retrieval_supports_pagination(alert_api):
+    alert_id = "alert-bank-test-01"
+
+    for index in range(3):
+        create_response = alert_api["client"].post(
+            f"/api/v1/alerts/{alert_id}/notes",
+            headers=headers(alert_api["analyst_one"]),
+            json={
+                "note": f"Investigation note {index + 1}",
+            },
+        )
+        assert create_response.status_code == 200
+
+    response = alert_api["client"].get(
+        f"/api/v1/alerts/{alert_id}/notes",
+        headers=headers(alert_api["analyst_one"]),
+        params={"limit": 2, "offset": 0},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 3
+    assert response.json()["limit"] == 2
+    assert response.json()["offset"] == 0
+    assert len(response.json()["notes"]) == 2
+
+
+def test_investigation_note_retrieval_rejects_invalid_pagination(
+    alert_api,
+):
+    response = alert_api["client"].get(
+        "/api/v1/alerts/alert-bank-test-01/notes",
+        headers=headers(alert_api["analyst_one"]),
+        params={"limit": 0},
+    )
+
+    assert response.status_code == 422
+
+
+def test_investigation_note_retrieval_returns_404_for_missing_alert(
+    alert_api,
+):
+    response = alert_api["client"].get(
+        "/api/v1/alerts/nonexistent-alert/notes",
+        headers=headers(alert_api["analyst_one"]),
+    )
+
+    assert response.status_code == 404

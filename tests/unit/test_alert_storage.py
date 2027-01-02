@@ -52,7 +52,7 @@ def make_alert(
     )
 
 
-def test_fresh_database_uses_schema_version_three(tmp_path):
+def test_fresh_database_uses_schema_version_four(tmp_path):
     database_path = tmp_path / "fresh.db"
 
     SQLiteEventStore(str(database_path))
@@ -60,11 +60,11 @@ def test_fresh_database_uses_schema_version_three(tmp_path):
     with sqlite3.connect(database_path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert SCHEMA_VERSION == 3
-    assert version == 3
+    assert SCHEMA_VERSION == 4
+    assert version == 4
 
 
-def test_schema_v2_creates_required_tables(tmp_path):
+def test_schema_v4_creates_required_tables(tmp_path):
     database_path = tmp_path / "schema.db"
 
     SQLiteEventStore(str(database_path))
@@ -87,10 +87,11 @@ def test_schema_v2_creates_required_tables(tmp_path):
         "alert_events",
         "alert_audit_log",
         "detection_outbox",
+        "alert_investigation_notes",
     }.issubset(tables)
 
 
-def test_version_one_database_migrates_to_version_three(tmp_path):
+def test_version_one_database_migrates_to_version_four(tmp_path):
     database_path = tmp_path / "version_one.db"
 
     with sqlite3.connect(database_path) as connection:
@@ -112,7 +113,7 @@ def test_version_one_database_migrates_to_version_three(tmp_path):
     with sqlite3.connect(database_path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert version == 3
+    assert version == 4
 
 
 def test_version_one_migration_preserves_existing_events(tmp_path):
@@ -166,7 +167,7 @@ def test_version_one_migration_preserves_existing_events(tmp_path):
     assert stored_event[0] == original_event_json
 
 
-def test_reopening_version_three_database_preserves_schema(tmp_path):
+def test_reopening_version_four_database_preserves_schema(tmp_path):
     database_path = tmp_path / "reopen_v2.db"
 
     SQLiteEventStore(str(database_path))
@@ -175,7 +176,7 @@ def test_reopening_version_three_database_preserves_schema(tmp_path):
     with sqlite3.connect(database_path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert version == 3
+    assert version == 4
 
 
 def test_creating_identical_alert_twice_is_idempotent(tmp_path):
@@ -668,6 +669,8 @@ def test_list_alerts_filters_by_severity_and_status(tmp_path):
     assert alerts[0].alert_id == "alert-test-high"
     assert alerts[0].severity == "high"
     assert alerts[0].status == "investigating"
+
+
 @pytest.mark.parametrize(
     "tenant_id",
     ["", "   ", None, 123],
@@ -677,3 +680,274 @@ def test_list_alerts_rejects_invalid_tenant_id(tmp_path, tenant_id):
 
     with pytest.raises(ValueError, match="Tenant ID must be a non-empty string"):
         store.list_alerts(tenant_id=tenant_id)
+
+
+def test_create_investigation_note_persists_note(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "investigation_note.db"))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    result = store.create_investigation_note(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+        actor_id="analyst-001",
+        note="Reviewed firewall event and identified suspicious activity.",
+    )
+
+    assert result is not None
+    assert result["tenant_id"] == "bank-test-01"
+    assert result["alert_id"] == "alert-test-0001"
+    assert result["actor_id"] == "analyst-001"
+    assert result["note"] == (
+        "Reviewed firewall event and identified suspicious activity."
+    )
+    assert result["note_id"]
+    assert result["created_at"].tzinfo == UTC
+
+
+def test_list_investigation_notes_returns_chronological_paginated_notes(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "note_pagination.db"))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    first = store.create_investigation_note(
+        "bank-test-01",
+        "alert-test-0001",
+        "analyst-001",
+        "First investigation observation.",
+    )
+    second = store.create_investigation_note(
+        "bank-test-01",
+        "alert-test-0001",
+        "analyst-002",
+        "Second investigation observation.",
+    )
+
+    assert first is not None
+    assert second is not None
+
+    notes, total = store.list_investigation_notes(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+        limit=1,
+        offset=0,
+    )
+
+    assert total == 2
+    assert len(notes) == 1
+    assert notes[0]["note_id"] == first["note_id"]
+
+    second_page, second_total = store.list_investigation_notes(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+        limit=1,
+        offset=1,
+    )
+
+    assert second_total == 2
+    assert len(second_page) == 1
+    assert second_page[0]["note_id"] == second["note_id"]
+
+
+def test_investigation_notes_prevent_cross_tenant_access(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "note_tenant_isolation.db"))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    created = store.create_investigation_note(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+        actor_id="analyst-001",
+        note="Confidential investigation observation.",
+    )
+
+    assert created is not None
+
+    cross_tenant_result = store.create_investigation_note(
+        tenant_id="bank-test-02",
+        alert_id="alert-test-0001",
+        actor_id="analyst-002",
+        note="Unauthorised cross-tenant attempt.",
+    )
+
+    assert cross_tenant_result is None
+
+    notes, total = store.list_investigation_notes(
+        tenant_id="bank-test-02",
+        alert_id="alert-test-0001",
+    )
+
+    assert notes == []
+    assert total == 0
+
+    original_notes, original_total = store.list_investigation_notes(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+    )
+
+    assert original_total == 1
+    assert len(original_notes) == 1
+    assert original_notes[0]["note_id"] == created["note_id"]
+
+
+def test_investigation_notes_prevent_update(tmp_path):
+    database_path = tmp_path / "investigation_note_update.db"
+    store = SQLiteEventStore(str(database_path))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    created = store.create_investigation_note(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+        actor_id="investigator-001",
+        note="Original investigation finding.",
+    )
+
+    assert created is not None
+
+    with sqlite3.connect(database_path) as connection:
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="Investigation notes cannot be modified",
+        ):
+            connection.execute(
+                """
+                UPDATE alert_investigation_notes
+                SET note = ?
+                WHERE tenant_id = ? AND note_id = ?
+                """,
+                (
+                    "Tampered investigation finding.",
+                    "bank-test-01",
+                    created["note_id"],
+                ),
+            )
+
+
+def test_investigation_notes_prevent_delete(tmp_path):
+    database_path = tmp_path / "investigation_note_delete.db"
+    store = SQLiteEventStore(str(database_path))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    created = store.create_investigation_note(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+        actor_id="investigator-001",
+        note="Original investigation finding.",
+    )
+
+    assert created is not None
+
+    with sqlite3.connect(database_path) as connection:
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="Investigation notes cannot be deleted",
+        ):
+            connection.execute(
+                """
+                DELETE FROM alert_investigation_notes
+                WHERE tenant_id = ? AND note_id = ?
+                """,
+                (
+                    "bank-test-01",
+                    created["note_id"],
+                ),
+            )
+
+
+def test_version_three_database_migrates_to_version_four_and_preserves_alert(
+    tmp_path,
+):
+    database_path = tmp_path / "version_three.db"
+
+    # Create a database with an existing alert.
+    store = SQLiteEventStore(str(database_path))
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    # Simulate the database as it existed at schema version 3.
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("DROP TRIGGER investigation_notes_prevent_update")
+        connection.execute("DROP TRIGGER investigation_notes_prevent_delete")
+        connection.execute("DROP TABLE alert_investigation_notes")
+        connection.execute("PRAGMA user_version = 3")
+
+    # Reopen the database to trigger the v3-to-v4 migration.
+    migrated_store = SQLiteEventStore(str(database_path))
+
+    with sqlite3.connect(database_path) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+
+        table_exists = connection.execute(
+            """
+            SELECT 1
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'alert_investigation_notes'
+            """
+        ).fetchone()
+
+        trigger_count = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM sqlite_master
+            WHERE type = 'trigger'
+              AND name IN (
+                  'investigation_notes_prevent_update',
+                  'investigation_notes_prevent_delete'
+              )
+            """
+        ).fetchone()[0]
+
+    preserved_alert = migrated_store.get_alert(
+        "bank-test-01",
+        "alert-test-0001",
+    )
+
+    assert version == 4
+    assert table_exists is not None
+    assert trigger_count == 2
+    assert preserved_alert is not None
+    assert preserved_alert.alert_id == "alert-test-0001"

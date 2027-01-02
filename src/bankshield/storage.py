@@ -16,7 +16,7 @@ from bankshield.event_ingestion import (
 )
 from bankshield.event_schemas import SecurityEvent
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class SQLiteEventStore:
@@ -99,11 +99,62 @@ class SQLiteEventStore:
                     self._migrate_v2_to_v3(connection)
                     connection.execute("PRAGMA user_version = 3")
                     current_version = 3
-
+                if current_version == 3:
+                    self._migrate_v3_to_v4(connection)
+                    connection.execute("PRAGMA user_version = 4")
+                    current_version = 4
                 if current_version != SCHEMA_VERSION:
                     raise RuntimeError(
                         f"Unsupported database schema version: {current_version}"
                     )
+
+    def _migrate_v3_to_v4(self, connection: sqlite3.Connection) -> None:
+
+        connection.execute(
+            """
+            CREATE TABLE alert_investigation_notes (
+                tenant_id TEXT NOT NULL,
+                note_id TEXT NOT NULL,
+                alert_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                note TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, note_id),
+                FOREIGN KEY (tenant_id, alert_id)
+                    REFERENCES security_alerts (tenant_id, alert_id)
+                    ON DELETE RESTRICT
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX idx_investigation_notes_tenant_alert_created
+            ON alert_investigation_notes (
+                tenant_id, alert_id, created_at, note_id
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TRIGGER investigation_notes_prevent_update
+            BEFORE UPDATE ON alert_investigation_notes
+            BEGIN
+                SELECT RAISE(ABORT, 'Investigation notes cannot be modified');
+            END;
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TRIGGER investigation_notes_prevent_delete
+            BEFORE DELETE ON alert_investigation_notes
+            BEGIN
+                SELECT RAISE(ABORT, 'Investigation notes cannot be deleted');
+            END;
+            """
+        )
 
     def _migrate_v1_to_v2(self, connection: sqlite3.Connection) -> None:
         """Create alert investigation and detection processing tables."""
@@ -698,6 +749,157 @@ class SQLiteEventStore:
                 alerts.append(alert)
 
         return alerts, total
+
+    def create_investigation_note(
+        self,
+        tenant_id: str,
+        alert_id: str,
+        actor_id: str,
+        note: str,
+    ) -> dict | None:
+        """Create an append-only investigation note for a tenant alert."""
+
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("Tenant ID cannot be empty")
+
+        if tenant_id != tenant_id.strip():
+            raise ValueError("Invalid tenant ID")
+
+        if not isinstance(alert_id, str) or not alert_id.strip():
+            raise ValueError("Alert ID cannot be empty")
+
+        if alert_id != alert_id.strip():
+            raise ValueError("Invalid alert ID")
+
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise ValueError("Actor ID cannot be empty")
+
+        if actor_id != actor_id.strip() or len(actor_id) > 128:
+            raise ValueError("Invalid actor ID")
+
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError("Investigation note cannot be empty")
+
+        if note != note.strip() or len(note) > 1000:
+            raise ValueError("Invalid investigation note")
+
+        note_id = uuid4().hex
+        created_at = datetime.now(UTC)
+
+        with closing(self._connect()) as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+
+                alert = connection.execute(
+                    """
+                    SELECT alert_id
+                    FROM security_alerts
+                    WHERE tenant_id = ? AND alert_id = ?
+                    """,
+                    (tenant_id, alert_id),
+                ).fetchone()
+
+                if alert is None:
+                    return None
+
+                connection.execute(
+                    """
+                    INSERT INTO alert_investigation_notes (
+                        tenant_id,
+                        note_id,
+                        alert_id,
+                        actor_id,
+                        note,
+                        created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tenant_id,
+                        note_id,
+                        alert_id,
+                        actor_id,
+                        note,
+                        created_at.isoformat(),
+                    ),
+                )
+
+        return {
+            "note_id": note_id,
+            "tenant_id": tenant_id,
+            "alert_id": alert_id,
+            "actor_id": actor_id,
+            "note": note,
+            "created_at": created_at,
+        }
+
+    def list_investigation_notes(
+        self,
+        tenant_id: str,
+        alert_id: str,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        """Retrieve investigation notes scoped to one tenant and alert."""
+
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("Tenant ID cannot be empty")
+
+        if tenant_id != tenant_id.strip():
+            raise ValueError("Invalid tenant ID")
+
+        if not isinstance(alert_id, str) or not alert_id.strip():
+            raise ValueError("Alert ID cannot be empty")
+
+        if alert_id != alert_id.strip():
+            raise ValueError("Invalid alert ID")
+
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            raise ValueError("Limit must be an integer")
+
+        if limit < 1 or limit > 100:
+            raise ValueError("Limit must be between 1 and 100")
+
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            raise ValueError("Offset must be an integer")
+
+        if offset < 0:
+            raise ValueError("Offset cannot be negative")
+
+        with closing(self._connect()) as connection:
+            total = connection.execute(
+                """
+                SELECT COUNT(*)
+                FROM alert_investigation_notes
+                WHERE tenant_id = ? AND alert_id = ?
+                """,
+                (tenant_id, alert_id),
+            ).fetchone()[0]
+
+            rows = connection.execute(
+                """
+                SELECT note_id, tenant_id, alert_id, actor_id, note, created_at
+                FROM alert_investigation_notes
+                WHERE tenant_id = ? AND alert_id = ?
+                ORDER BY created_at ASC, note_id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (tenant_id, alert_id, limit, offset),
+            ).fetchall()
+
+        notes = [
+            {
+                "note_id": row["note_id"],
+                "tenant_id": row["tenant_id"],
+                "alert_id": row["alert_id"],
+                "actor_id": row["actor_id"],
+                "note": row["note"],
+                "created_at": datetime.fromisoformat(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+        return notes, total
 
     def list_events(
         self,

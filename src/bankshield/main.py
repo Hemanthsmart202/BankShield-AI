@@ -1,4 +1,3 @@
-
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -57,6 +56,15 @@ class AlertStatusUpdateRequest(BaseModel):
     note: str = Field(min_length=1, max_length=1000)
 
 
+class InvestigationNoteCreateRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+    )
+
+    note: str = Field(min_length=1, max_length=1000)
+
+
 def create_app(
     authenticator: MultiTenantAuthenticator | None = None,
     event_store: InMemoryEventStore | SQLiteEventStore | None = None,
@@ -71,9 +79,7 @@ def create_app(
     application.add_middleware(SecurityHeadersMiddleware)
 
     application.state.authenticator = (
-        authenticator
-        if authenticator is not None
-        else MultiTenantAuthenticator()
+        authenticator if authenticator is not None else MultiTenantAuthenticator()
     )
 
     application.state.analyst_authenticator = (
@@ -120,9 +126,7 @@ def create_app(
             )
 
         try:
-            return application.state.analyst_authenticator.authenticate(
-                analyst_token
-            )
+            return application.state.analyst_authenticator.authenticate(analyst_token)
         except AnalystAuthenticationError:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -176,7 +180,7 @@ def create_app(
     )
     async def ingest_security_event(
         event_data: dict[str, Any],
-        source: AuthenticatedSource = Depends(authenticate_source), # noqa: B008
+        source: AuthenticatedSource = Depends(authenticate_source),  # noqa: B008
     ):
         for field in ("observed_at", "received_at"):
             value = event_data.get(field)
@@ -233,7 +237,7 @@ def create_app(
 
     @application.get("/api/v1/security/events")
     def retrieve_security_events(
-        source: AuthenticatedSource = Depends(authenticate_source), # noqa: B008
+        source: AuthenticatedSource = Depends(authenticate_source),  # noqa: B008
         limit: Annotated[int, Query(ge=1, le=100)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
         severity: Literal[
@@ -242,7 +246,8 @@ def create_app(
             "medium",
             "high",
             "critical",
-        ] | None = None,
+        ]
+        | None = None,
         from_date: datetime | None = None,
         to_date: datetime | None = None,
     ):
@@ -256,19 +261,14 @@ def create_app(
             )
 
         if to_date is not None and (
-            to_date.tzinfo is None
-            or to_date.utcoffset() != UTC.utcoffset(to_date)
+            to_date.tzinfo is None or to_date.utcoffset() != UTC.utcoffset(to_date)
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="to_date must use UTC timezone",
             )
 
-        if (
-            from_date is not None
-            and to_date is not None
-            and from_date > to_date
-        ):
+        if from_date is not None and to_date is not None and from_date > to_date:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="from_date cannot be later than to_date",
@@ -293,7 +293,7 @@ def create_app(
 
     @application.get("/api/v1/alerts")
     async def retrieve_alerts(
-        analyst: AuthenticatedAnalyst = Depends(    # noqa: B008
+        analyst: AuthenticatedAnalyst = Depends(  # noqa: B008
             require_permission(Permission.VIEW_ALERTS)  # noqa: B008
         ),
         limit: Annotated[int, Query(ge=1, le=100)] = 100,
@@ -304,13 +304,15 @@ def create_app(
             "medium",
             "high",
             "critical",
-        ] | None = None,
+        ]
+        | None = None,
         alert_status: Literal[
             "open",
             "investigating",
             "resolved",
             "dismissed",
-        ] | None = None,
+        ]
+        | None = None,
     ):
         alerts, total = application.state.event_store.list_alerts(
             tenant_id=analyst.tenant_id,
@@ -331,8 +333,8 @@ def create_app(
     async def retrieve_alert(
         alert_id: str,
         analyst: AuthenticatedAnalyst = Depends(  # noqa: B008
-        require_permission(Permission.VIEW_INVESTIGATION)  # noqa: B008
-    ),
+            require_permission(Permission.VIEW_INVESTIGATION)  # noqa: B008
+        ),
     ):
         alert = application.state.event_store.get_alert(
             tenant_id=analyst.tenant_id,
@@ -352,7 +354,7 @@ def create_app(
         alert_id: str,
         request: AlertStatusUpdateRequest,
         analyst: AuthenticatedAnalyst = Depends(  # noqa: B008
-        require_permission(Permission.UPDATE_ALERT_STATUS)  # noqa: B008
+            require_permission(Permission.UPDATE_ALERT_STATUS)  # noqa: B008
         ),
     ):
         try:
@@ -376,6 +378,80 @@ def create_app(
             )
 
         return alert.model_dump(mode="json")
+
+    @application.post("/api/v1/alerts/{alert_id}/notes")
+    async def create_alert_investigation_note(
+        alert_id: str,
+        request: InvestigationNoteCreateRequest,
+        analyst: Annotated[
+            AuthenticatedAnalyst,
+            Depends(require_permission(Permission.ADD_INVESTIGATION_NOTE)),
+        ],
+    ):
+        try:
+            created_note = application.state.event_store.create_investigation_note(
+                tenant_id=analyst.tenant_id,
+                alert_id=alert_id,
+                actor_id=analyst.analyst_id,
+                note=request.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from None
+
+        if created_note is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Alert not found",
+            )
+
+        return {
+            **created_note,
+            "created_at": created_note["created_at"].isoformat(),
+        }
+
+    @application.get("/api/v1/alerts/{alert_id}/notes")
+    async def retrieve_alert_investigation_notes(
+        alert_id: str,
+        analyst: Annotated[
+            AuthenticatedAnalyst,
+            Depends(require_permission(Permission.VIEW_INVESTIGATION)),
+        ],
+        limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ):
+        alert = application.state.event_store.get_alert(
+            tenant_id=analyst.tenant_id,
+            alert_id=alert_id,
+        )
+
+        if alert is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Alert not found",
+            )
+
+        notes, total = application.state.event_store.list_investigation_notes(
+            tenant_id=analyst.tenant_id,
+            alert_id=alert_id,
+            limit=limit,
+            offset=offset,
+        )
+
+        return {
+            "notes": [
+                {
+                    **note,
+                    "created_at": note["created_at"].isoformat(),
+                }
+                for note in notes
+            ],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
     return application
 
