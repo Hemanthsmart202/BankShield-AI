@@ -570,3 +570,112 @@ def test_update_alert_status_rejects_non_string_status(tmp_path):
             actor_id="analyst-001",
             note="Testing invalid status type",
         )
+
+
+def test_list_alerts_is_tenant_scoped_and_paginated(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "list_alerts.db"))
+
+    context = IngestionContext(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+    store.ingest(make_event(), context)
+
+    first = make_alert(
+        alert_id="alert-test-0001",
+    ).model_copy(
+        update={
+            "created_at": datetime(2027, 1, 2, 8, 0, tzinfo=UTC),
+            "updated_at": datetime(2027, 1, 2, 8, 0, tzinfo=UTC),
+        }
+    )
+
+    second = make_alert(
+        alert_id="alert-test-0002",
+    ).model_copy(
+        update={
+            "created_at": datetime(2027, 1, 2, 9, 0, tzinfo=UTC),
+            "updated_at": datetime(2027, 1, 2, 9, 0, tzinfo=UTC),
+        }
+    )
+
+    store.create_alert(first)
+    store.create_alert(second)
+
+    alerts, total = store.list_alerts(
+        tenant_id="bank-test-01",
+        limit=1,
+        offset=0,
+    )
+
+    assert total == 2
+    assert len(alerts) == 1
+    assert alerts[0].alert_id == "alert-test-0002"
+    assert alerts[0].event_ids == ["evt-test-0001"]
+
+    other_tenant_alerts, other_total = store.list_alerts(
+        tenant_id="bank-test-02",
+    )
+
+    assert other_tenant_alerts == []
+    assert other_total == 0
+
+
+def test_list_alerts_filters_by_severity_and_status(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "filtered_alerts.db"))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+
+    high_alert = make_alert(
+        alert_id="alert-test-high",
+    )
+
+    critical_alert = make_alert(
+        alert_id="alert-test-critical",
+    ).model_copy(update={"severity": "critical"})
+
+    low_alert = make_alert(
+        alert_id="alert-test-low",
+    ).model_copy(update={"severity": "low"})
+
+    store.create_alert(high_alert)
+    store.create_alert(critical_alert)
+    store.create_alert(low_alert)
+
+    store.update_alert_status(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-high",
+        new_status="investigating",
+        actor_id="analyst-001",
+        note="Investigation started",
+        updated_at=datetime(2027, 1, 2, 9, 0, tzinfo=UTC),
+    )
+
+    alerts, total = store.list_alerts(
+        tenant_id="bank-test-01",
+        severity="high",
+        status="investigating",
+    )
+
+    assert total == 1
+    assert len(alerts) == 1
+    assert alerts[0].alert_id == "alert-test-high"
+    assert alerts[0].severity == "high"
+    assert alerts[0].status == "investigating"
+
+
+@pytest.mark.parametrize(
+    "tenant_id",
+    ["", "   ", None, 123],
+)
+def test_list_alerts_rejects_invalid_tenant_id(tmp_path, tenant_id):
+    store = SQLiteEventStore(str(tmp_path / "invalid_tenant.db"))
+
+    with pytest.raises(ValueError, match="Tenant ID must be a non-empty string"):
+        store.list_alerts(tenant_id=tenant_id)

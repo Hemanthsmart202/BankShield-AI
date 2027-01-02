@@ -628,6 +628,77 @@ class SQLiteEventStore:
         alert = SecurityAlert.model_validate(alert_data)
         return alert.model_copy(deep=True)
 
+    def list_alerts(
+        self,
+        tenant_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        severity: str | None = None,
+        status: str | None = None,
+    ) -> tuple[list[SecurityAlert], int]:
+        """Return paginated alerts scoped to one tenant."""
+
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("Tenant ID must be a non-empty string")
+
+        if limit < 1 or limit > 100:
+            raise ValueError("Limit must be between 1 and 100")
+
+        if offset < 0:
+            raise ValueError("Offset cannot be negative")
+
+        allowed_severities = {"informational", "low", "medium", "high", "critical"}
+        allowed_statuses = {"open", "investigating", "resolved", "dismissed"}
+
+        if severity is not None and severity not in allowed_severities:
+            raise ValueError("Invalid alert severity")
+
+        if status is not None and status not in allowed_statuses:
+            raise ValueError("Invalid alert status")
+
+        conditions = ["tenant_id = ?"]
+        parameters: list[str | int] = [tenant_id]
+
+        if severity is not None:
+            conditions.append("severity = ?")
+            parameters.append(severity)
+
+        if status is not None:
+            conditions.append("status = ?")
+            parameters.append(status)
+
+        where_clause = " AND ".join(conditions)
+
+        with closing(self._connect()) as connection:
+            total = connection.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM security_alerts
+                WHERE {where_clause}
+                """,
+                parameters,
+            ).fetchone()[0]
+
+            rows = connection.execute(
+                f"""
+                SELECT alert_id
+                FROM security_alerts
+                WHERE {where_clause}
+                ORDER BY created_at DESC, alert_id ASC
+                LIMIT ? OFFSET ?
+                """,
+                [*parameters, limit, offset],
+            ).fetchall()
+
+        alerts = []
+
+        for row in rows:
+            alert = self.get_alert(tenant_id, row["alert_id"])
+            if alert is not None:
+                alerts.append(alert)
+
+        return alerts, total
+
     def list_events(
         self,
         tenant_id: str,
