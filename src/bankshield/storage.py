@@ -350,8 +350,13 @@ class SQLiteEventStore:
 
                     existing_alert = SecurityAlert.model_validate(existing_data)
 
+                    existing_data_json = existing_alert.model_dump(mode="json")
+                    existing_data_json["event_ids"] = sorted(
+                        existing_data_json["event_ids"]
+                    )
+
                     existing_json = json.dumps(
-                        existing_alert.model_dump(mode="json"),
+                        existing_data_json,
                         sort_keys=True,
                         separators=(",", ":"),
                         allow_nan=False,
@@ -412,6 +417,56 @@ class SQLiteEventStore:
                         for event_id in alert.event_ids
                     ],
                 )
+
+        return alert.model_copy(deep=True)
+
+    def get_alert(
+        self,
+        tenant_id: str,
+        alert_id: str,
+    ) -> SecurityAlert | None:
+        """Retrieve an alert and its relationships within one tenant."""
+
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                SELECT *
+                FROM security_alerts
+                WHERE tenant_id = ? AND alert_id = ?
+                """,
+                (tenant_id, alert_id),
+            ).fetchone()
+
+            if row is None:
+                return None
+
+            event_rows = connection.execute(
+                """
+                SELECT event_id
+                FROM alert_events
+                WHERE tenant_id = ? AND alert_id = ?
+                ORDER BY event_id
+                """,
+                (tenant_id, alert_id),
+            ).fetchall()
+
+        alert_data = {
+            "alert_id": row["alert_id"],
+            "schema_version": row["schema_version"],
+            "tenant_id": row["tenant_id"],
+            "rule_id": row["rule_id"],
+            "title": row["title"],
+            "description": row["description"],
+            "severity": row["severity"],
+            "confidence": row["confidence"],
+            "status": row["status"],
+            "event_ids": [event_row["event_id"] for event_row in event_rows],
+            "evidence_refs": json.loads(row["evidence_refs_json"]),
+            "created_at": datetime.fromisoformat(row["created_at"]),
+            "updated_at": datetime.fromisoformat(row["updated_at"]),
+        }
+
+        alert = SecurityAlert.model_validate(alert_data)
 
         return alert.model_copy(deep=True)
 

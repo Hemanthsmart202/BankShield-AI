@@ -247,3 +247,84 @@ def test_identical_alert_with_different_event_order_is_idempotent(tmp_path):
 
     assert result.alert_id == original_alert.alert_id
     assert result.event_ids == reordered_alert.event_ids
+
+
+def test_get_alert_retrieves_persisted_alert_and_relationships(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "get_alert.db"))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+
+    store.create_alert(make_alert())
+
+    result = store.get_alert("bank-test-01", "alert-test-0001")
+
+    assert result is not None
+    assert result.alert_id == "alert-test-0001"
+    assert result.tenant_id == "bank-test-01"
+    assert result.title == "Suspicious firewall activity"
+    assert result.severity == "high"
+    assert result.event_ids == ["evt-test-0001"]
+    assert result.evidence_refs == ["evidence-test-0001"]
+
+
+def test_get_alert_returns_none_when_alert_does_not_exist(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "missing_alert.db"))
+
+    result = store.get_alert("bank-test-01", "unknown-alert")
+
+    assert result is None
+
+
+def test_get_alert_prevents_cross_tenant_retrieval(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "tenant_alert.db"))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+
+    store.create_alert(make_alert())
+
+    result = store.get_alert("bank-test-02", "alert-test-0001")
+
+    assert result is None
+
+
+def test_get_alert_returns_independent_model_copy(tmp_path):
+    store = SQLiteEventStore(str(tmp_path / "alert_copy.db"))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+
+    store.create_alert(make_alert())
+
+    retrieved_alert = store.get_alert(
+        "bank-test-01",
+        "alert-test-0001",
+    )
+
+    assert retrieved_alert is not None
+
+    retrieved_alert.title = "Modified in memory"
+
+    second_retrieval = store.get_alert(
+        "bank-test-01",
+        "alert-test-0001",
+    )
+
+    assert second_retrieval is not None
+    assert second_retrieval.title == "Suspicious firewall activity"
