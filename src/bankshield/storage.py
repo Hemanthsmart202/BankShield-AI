@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from bankshield.alert_schemas import SecurityAlert
 from bankshield.event_ingestion import (
     EventConflictError,
     IngestionContext,
@@ -285,6 +286,135 @@ class SQLiteEventStore:
 
         return int(row[0])
 
+    def create_alert(self, alert: SecurityAlert) -> SecurityAlert:
+        """Persist an alert and its event relationships atomically."""
+
+        if not isinstance(alert, SecurityAlert):
+            raise TypeError("Alert must be a validated SecurityAlert instance")
+
+        if alert.status != "open":
+            raise ValueError("New alerts must have open status")
+
+        alert_data = alert.model_dump(mode="json")
+        alert_data["event_ids"] = sorted(alert_data["event_ids"])
+
+        alert_json = json.dumps(
+            alert_data,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+        with closing(self._connect()) as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+
+                existing = connection.execute(
+                    """
+                    SELECT *
+                    FROM security_alerts
+                    WHERE tenant_id = ? AND alert_id = ?
+                    """,
+                    (alert.tenant_id, alert.alert_id),
+                ).fetchone()
+
+                if existing is not None:
+                    existing_event_ids = [
+                        row["event_id"]
+                        for row in connection.execute(
+                            """
+                            SELECT event_id
+                            FROM alert_events
+                            WHERE tenant_id = ? AND alert_id = ?
+                            ORDER BY event_id
+                            """,
+                            (alert.tenant_id, alert.alert_id),
+                        ).fetchall()
+                    ]
+
+                    existing_data = {
+                        "alert_id": existing["alert_id"],
+                        "schema_version": existing["schema_version"],
+                        "tenant_id": existing["tenant_id"],
+                        "rule_id": existing["rule_id"],
+                        "title": existing["title"],
+                        "description": existing["description"],
+                        "severity": existing["severity"],
+                        "confidence": existing["confidence"],
+                        "status": existing["status"],
+                        "event_ids": existing_event_ids,
+                        "evidence_refs": json.loads(existing["evidence_refs_json"]),
+                        "created_at": datetime.fromisoformat(existing["created_at"]),
+                        "updated_at": datetime.fromisoformat(existing["updated_at"]),
+                    }
+
+                    existing_alert = SecurityAlert.model_validate(existing_data)
+
+                    existing_json = json.dumps(
+                        existing_alert.model_dump(mode="json"),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    )
+
+                    if existing_json != alert_json:
+                        raise ValueError(
+                            "Alert ID already exists with different alert data"
+                        )
+
+                    return alert.model_copy(deep=True)
+
+                connection.execute(
+                    """
+                    INSERT INTO security_alerts (
+                        tenant_id,
+                        alert_id,
+                        schema_version,
+                        rule_id,
+                        title,
+                        description,
+                        severity,
+                        confidence,
+                        status,
+                        evidence_refs_json,
+                        created_at,
+                        updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        alert.tenant_id,
+                        alert.alert_id,
+                        alert.schema_version,
+                        alert.rule_id,
+                        alert.title,
+                        alert.description,
+                        alert.severity,
+                        alert.confidence,
+                        alert.status,
+                        json.dumps(alert.evidence_refs),
+                        alert.created_at.isoformat(),
+                        alert.updated_at.isoformat(),
+                    ),
+                )
+
+                connection.executemany(
+                    """
+                    INSERT INTO alert_events (
+                        tenant_id,
+                        alert_id,
+                        event_id
+                    )
+                    VALUES (?, ?, ?)
+                    """,
+                    [
+                        (alert.tenant_id, alert.alert_id, event_id)
+                        for event_id in alert.event_ids
+                    ],
+                )
+
+        return alert.model_copy(deep=True)
+
     def list_events(
         self,
         tenant_id: str,
@@ -299,6 +429,7 @@ class SQLiteEventStore:
 
         if limit < 1 or limit > 100:
             raise ValueError("Limit must be between 1 and 100")
+
         if offset < 0:
             raise ValueError("Offset cannot be negative")
 

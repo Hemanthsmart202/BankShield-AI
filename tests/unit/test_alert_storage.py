@@ -1,6 +1,55 @@
 import sqlite3
+from datetime import UTC, datetime
 
+import pytest
+
+from bankshield.alert_schemas import SecurityAlert
+from bankshield.event_ingestion import IngestionContext
 from bankshield.storage import SCHEMA_VERSION, SQLiteEventStore
+
+from .test_event_ingestion import make_event
+
+
+def test_create_alert_persists_alert_and_event_relationship(tmp_path):
+    database_path = tmp_path / "alerts.db"
+    store = SQLiteEventStore(str(database_path))
+
+    event = make_event()
+    context = IngestionContext(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+    store.ingest(event, context)
+
+    alert = make_alert()
+
+    result = store.create_alert(alert)
+
+    assert result.alert_id == "alert-test-0001"
+    assert result.event_ids == ["evt-test-0001"]
+
+
+def make_alert(
+    alert_id: str = "alert-test-0001",
+    tenant_id: str = "bank-test-01",
+) -> SecurityAlert:
+    now = datetime(2027, 1, 2, 8, 0, tzinfo=UTC)
+
+    return SecurityAlert(
+        alert_id=alert_id,
+        schema_version="1.0",
+        tenant_id=tenant_id,
+        rule_id="RULE-FIREWALL-001",
+        title="Suspicious firewall activity",
+        description="A synthetic firewall security event requires investigation",
+        severity="high",
+        confidence=0.95,
+        status="open",
+        event_ids=["evt-test-0001"],
+        evidence_refs=["evidence-test-0001"],
+        created_at=now,
+        updated_at=now,
+    )
 
 
 def test_fresh_database_uses_schema_version_two(tmp_path):
@@ -127,3 +176,74 @@ def test_reopening_version_two_database_preserves_schema(tmp_path):
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
     assert version == 2
+
+
+def test_creating_identical_alert_twice_is_idempotent(tmp_path):
+    database_path = tmp_path / "duplicate_alert.db"
+    store = SQLiteEventStore(str(database_path))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+
+    alert = make_alert()
+
+    first = store.create_alert(alert)
+    second = store.create_alert(alert)
+
+    assert first == second
+
+
+def test_creating_alert_with_same_id_but_different_data_fails(tmp_path):
+    database_path = tmp_path / "conflicting_alert.db"
+    store = SQLiteEventStore(str(database_path))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+
+    original_alert = make_alert()
+    store.create_alert(original_alert)
+
+    conflicting_alert = original_alert.model_copy(
+        update={"title": "Different alert title"}
+    )
+
+    with pytest.raises(ValueError):
+        store.create_alert(conflicting_alert)
+
+
+def test_identical_alert_with_different_event_order_is_idempotent(tmp_path):
+    database_path = tmp_path / "event_order_alert.db"
+    store = SQLiteEventStore(str(database_path))
+
+    context = IngestionContext(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+
+    store.ingest(make_event("evt-test-0001"), context)
+    store.ingest(make_event("evt-test-0002"), context)
+
+    original_alert = make_alert().model_copy(
+        update={"event_ids": ["evt-test-0001", "evt-test-0002"]}
+    )
+
+    store.create_alert(original_alert)
+
+    reordered_alert = original_alert.model_copy(
+        update={"event_ids": ["evt-test-0002", "evt-test-0001"]}
+    )
+
+    result = store.create_alert(reordered_alert)
+
+    assert result.alert_id == original_alert.alert_id
+    assert result.event_ids == reordered_alert.event_ids
