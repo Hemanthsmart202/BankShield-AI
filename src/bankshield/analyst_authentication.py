@@ -138,3 +138,100 @@ class AnalystAuthenticator:
                     return True
 
         return False
+
+
+@dataclass(frozen=True, slots=True)
+class AdminCredential:
+    """Salted password hash for a development administrator account."""
+
+    tenant_id: str
+    username: str
+    salt: bytes
+    password_hash: bytes
+
+
+class AdminAuthenticator:
+    """Development-only administrator password authentication."""
+
+    ITERATIONS = 600_000
+
+    def __init__(self) -> None:
+        self._credentials: dict[str, AdminCredential] = {}
+        self._lock = RLock()
+
+    @classmethod
+    def _hash_password(cls, password: str, salt: bytes) -> bytes:
+        return hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt,
+            cls.ITERATIONS,
+        )
+
+    def register_admin(
+        self,
+        tenant_id: str,
+        username: str,
+        password: str,
+    ) -> None:
+        """Register an administrator using a salted password hash."""
+
+        if (
+            not isinstance(tenant_id, str)
+            or not tenant_id
+            or tenant_id != tenant_id.strip()
+            or len(tenant_id) > 128
+        ):
+            raise ValueError("Invalid tenant ID")
+
+        if (
+            not isinstance(username, str)
+            or not username
+            or username != username.strip()
+            or len(username) > 128
+        ):
+            raise ValueError("Invalid administrator username")
+
+        if not isinstance(password, str) or len(password) < 12:
+            raise ValueError("Administrator password is too short")
+
+        salt = secrets.token_bytes(16)
+        password_hash = self._hash_password(password, salt)
+
+        with self._lock:
+            if username in self._credentials:
+                raise ValueError("Administrator already registered")
+
+            self._credentials[username] = AdminCredential(
+                tenant_id=tenant_id,
+                username=username,
+                salt=salt,
+                password_hash=password_hash,
+            )
+
+    def authenticate(
+        self,
+        username: str,
+        password: str,
+    ) -> AuthenticatedAnalyst:
+        """Authenticate an administrator and return trusted identity."""
+
+        if not isinstance(username, str) or not isinstance(password, str):
+            raise AnalystAuthenticationError("Invalid administrator credentials")
+
+        with self._lock:
+            credential = self._credentials.get(username)
+
+        if credential is None:
+            raise AnalystAuthenticationError("Invalid administrator credentials")
+
+        supplied_hash = self._hash_password(password, credential.salt)
+
+        if not hmac.compare_digest(supplied_hash, credential.password_hash):
+            raise AnalystAuthenticationError("Invalid administrator credentials")
+
+        return AuthenticatedAnalyst(
+            tenant_id=credential.tenant_id,
+            analyst_id=credential.username,
+            role="admin",
+        )

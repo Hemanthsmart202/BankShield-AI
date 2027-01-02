@@ -1,6 +1,7 @@
 import pytest
 
 from bankshield.analyst_authentication import (
+    AdminAuthenticator,
     AnalystAuthenticationError,
     AnalystAuthenticator,
 )
@@ -131,3 +132,87 @@ def test_revoking_unknown_token_returns_false():
     authenticator = AnalystAuthenticator()
 
     assert authenticator.revoke_token("unknown-token") is False
+
+
+def test_admin_registration_and_authentication():
+    authenticator = AdminAuthenticator()
+
+    authenticator.register_admin(
+        tenant_id="bankshield-demo",
+        username="test-admin",
+        password="Test-Only-Strong-Password-2027!",
+    )
+
+    identity = authenticator.authenticate(
+        "test-admin",
+        "Test-Only-Strong-Password-2027!",
+    )
+
+    assert identity.tenant_id == "bankshield-demo"
+    assert identity.analyst_id == "test-admin"
+    assert identity.role == "admin"
+
+
+def test_admin_authentication_rejects_wrong_password():
+    authenticator = AdminAuthenticator()
+
+    authenticator.register_admin(
+        "bankshield-demo",
+        "test-admin",
+        "Test-Only-Strong-Password-2027!",
+    )
+
+    with pytest.raises(AnalystAuthenticationError):
+        authenticator.authenticate("test-admin", "Wrong-Password-2027!")
+
+
+def test_admin_authentication_rejects_unknown_username():
+    authenticator = AdminAuthenticator()
+
+    with pytest.raises(AnalystAuthenticationError):
+        authenticator.authenticate("unknown-admin", "Some-Password-2027!")
+
+
+def test_admin_password_is_not_stored_in_plaintext():
+    authenticator = AdminAuthenticator()
+    password = "Test-Only-Strong-Password-2027!"
+
+    authenticator.register_admin(
+        "bankshield-demo",
+        "test-admin",
+        password,
+    )
+
+    credential = authenticator._credentials["test-admin"]
+
+    assert password not in str(credential)
+    assert credential.password_hash != password.encode("utf-8")
+    assert len(credential.salt) == 16
+
+
+def test_duplicate_admin_registration_is_rejected():
+    authenticator = AdminAuthenticator()
+
+    authenticator.register_admin(
+        "bankshield-demo",
+        "test-admin",
+        "Test-Only-Strong-Password-2027!",
+    )
+
+    with pytest.raises(ValueError):
+        authenticator.register_admin(
+            "bankshield-demo",
+            "test-admin",
+            "Another-Strong-Password-2027!",
+        )
+
+
+def test_short_admin_password_is_rejected():
+    authenticator = AdminAuthenticator()
+
+    with pytest.raises(ValueError):
+        authenticator.register_admin(
+            "bankshield-demo",
+            "test-admin",
+            "short",
+        )
