@@ -668,8 +668,6 @@ def test_list_alerts_filters_by_severity_and_status(tmp_path):
     assert alerts[0].alert_id == "alert-test-high"
     assert alerts[0].severity == "high"
     assert alerts[0].status == "investigating"
-
-
 @pytest.mark.parametrize(
     "tenant_id",
     ["", "   ", None, 123],

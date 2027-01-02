@@ -1,10 +1,16 @@
+
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.security import APIKeyHeader
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from bankshield.analyst_authentication import (
+    AnalystAuthenticationError,
+    AnalystAuthenticator,
+    AuthenticatedAnalyst,
+)
 from bankshield.authentication import (
     AuthenticatedSource,
     AuthenticationError,
@@ -19,6 +25,7 @@ from bankshield.event_ingestion import (
     SourceIdentityMismatchError,
 )
 from bankshield.event_schemas import SecurityEvent
+from bankshield.permissions import Permission, has_permission
 from bankshield.schemas import TransactionRequest
 from bankshield.security_middleware import SecurityHeadersMiddleware
 from bankshield.storage import SQLiteEventStore
@@ -28,10 +35,32 @@ api_key_header = APIKeyHeader(
     auto_error=False,
 )
 
+analyst_token_header = APIKeyHeader(
+    name="X-Analyst-Token",
+    auto_error=False,
+)
+
+
+class AlertStatusUpdateRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+    )
+
+    new_status: Literal[
+        "open",
+        "investigating",
+        "resolved",
+        "dismissed",
+    ]
+
+    note: str = Field(min_length=1, max_length=1000)
+
 
 def create_app(
     authenticator: MultiTenantAuthenticator | None = None,
     event_store: InMemoryEventStore | SQLiteEventStore | None = None,
+    analyst_authenticator: AnalystAuthenticator | None = None,
 ) -> FastAPI:
     application = FastAPI(
         title="BankShield AI",
@@ -42,8 +71,17 @@ def create_app(
     application.add_middleware(SecurityHeadersMiddleware)
 
     application.state.authenticator = (
-        authenticator if authenticator is not None else MultiTenantAuthenticator()
+        authenticator
+        if authenticator is not None
+        else MultiTenantAuthenticator()
     )
+
+    application.state.analyst_authenticator = (
+        analyst_authenticator
+        if analyst_authenticator is not None
+        else AnalystAuthenticator()
+    )
+
     settings = get_settings()
 
     application.state.event_store = (
@@ -70,6 +108,41 @@ def create_app(
                 detail="Invalid API credentials",
                 headers={"WWW-Authenticate": "APIKey"},
             ) from None
+
+    async def authenticate_analyst(
+        analyst_token: str | None = Depends(analyst_token_header),
+    ) -> AuthenticatedAnalyst:
+        if not analyst_token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid analyst credentials",
+                headers={"WWW-Authenticate": "APIKey"},
+            )
+
+        try:
+            return application.state.analyst_authenticator.authenticate(
+                analyst_token
+            )
+        except AnalystAuthenticationError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid analyst credentials",
+                headers={"WWW-Authenticate": "APIKey"},
+            ) from None
+
+    def require_permission(permission: Permission):
+        async def require_permission_dependency(
+            analyst: AuthenticatedAnalyst = Depends(authenticate_analyst),  # noqa: B008
+        ) -> AuthenticatedAnalyst:
+            if not has_permission(analyst, permission):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Insufficient permissions",
+                )
+
+            return analyst
+
+        return require_permission_dependency
 
     @application.get("/")
     async def root():
@@ -103,10 +176,7 @@ def create_app(
     )
     async def ingest_security_event(
         event_data: dict[str, Any],
-        source: Annotated[
-            AuthenticatedSource,
-            Depends(authenticate_source),
-        ],
+        source: AuthenticatedSource = Depends(authenticate_source), # noqa: B008
     ):
         for field in ("observed_at", "received_at"):
             value = event_data.get(field)
@@ -163,10 +233,7 @@ def create_app(
 
     @application.get("/api/v1/security/events")
     def retrieve_security_events(
-        source: Annotated[
-            AuthenticatedSource,
-            Depends(authenticate_source),
-        ],
+        source: AuthenticatedSource = Depends(authenticate_source), # noqa: B008
         limit: Annotated[int, Query(ge=1, le=100)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
         severity: Literal[
@@ -175,8 +242,7 @@ def create_app(
             "medium",
             "high",
             "critical",
-        ]
-        | None = None,
+        ] | None = None,
         from_date: datetime | None = None,
         to_date: datetime | None = None,
     ):
@@ -190,14 +256,19 @@ def create_app(
             )
 
         if to_date is not None and (
-            to_date.tzinfo is None or to_date.utcoffset() != UTC.utcoffset(to_date)
+            to_date.tzinfo is None
+            or to_date.utcoffset() != UTC.utcoffset(to_date)
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="to_date must use UTC timezone",
             )
 
-        if from_date is not None and to_date is not None and from_date > to_date:
+        if (
+            from_date is not None
+            and to_date is not None
+            and from_date > to_date
+        ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="from_date cannot be later than to_date",
@@ -219,6 +290,92 @@ def create_app(
             "limit": limit,
             "offset": offset,
         }
+
+    @application.get("/api/v1/alerts")
+    async def retrieve_alerts(
+        analyst: AuthenticatedAnalyst = Depends(    # noqa: B008
+            require_permission(Permission.VIEW_ALERTS)  # noqa: B008
+        ),
+        limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        severity: Literal[
+            "informational",
+            "low",
+            "medium",
+            "high",
+            "critical",
+        ] | None = None,
+        alert_status: Literal[
+            "open",
+            "investigating",
+            "resolved",
+            "dismissed",
+        ] | None = None,
+    ):
+        alerts, total = application.state.event_store.list_alerts(
+            tenant_id=analyst.tenant_id,
+            limit=limit,
+            offset=offset,
+            severity=severity,
+            status=alert_status,
+        )
+
+        return {
+            "alerts": [alert.model_dump(mode="json") for alert in alerts],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @application.get("/api/v1/alerts/{alert_id}")
+    async def retrieve_alert(
+        alert_id: str,
+        analyst: AuthenticatedAnalyst = Depends(  # noqa: B008
+        require_permission(Permission.VIEW_INVESTIGATION)  # noqa: B008
+    ),
+    ):
+        alert = application.state.event_store.get_alert(
+            tenant_id=analyst.tenant_id,
+            alert_id=alert_id,
+        )
+
+        if alert is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Alert not found",
+            )
+
+        return alert.model_dump(mode="json")
+
+    @application.patch("/api/v1/alerts/{alert_id}/status")
+    async def update_alert_status(
+        alert_id: str,
+        request: AlertStatusUpdateRequest,
+        analyst: AuthenticatedAnalyst = Depends(  # noqa: B008
+        require_permission(Permission.UPDATE_ALERT_STATUS)  # noqa: B008
+        ),
+    ):
+        try:
+            alert = application.state.event_store.update_alert_status(
+                tenant_id=analyst.tenant_id,
+                alert_id=alert_id,
+                new_status=request.new_status,
+                actor_id=analyst.analyst_id,
+                note=request.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from None
+
+        if alert is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Alert not found",
+            )
+
+        return alert.model_dump(mode="json")
 
     return application
 
