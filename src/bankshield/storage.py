@@ -3,8 +3,9 @@ import os
 import sqlite3
 import stat
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from bankshield.alert_schemas import SecurityAlert
 from bankshield.event_ingestion import (
@@ -378,7 +379,6 @@ class SQLiteEventStore:
                     }
 
                     existing_alert = SecurityAlert.model_validate(existing_data)
-
                     existing_data_json = existing_alert.model_dump(mode="json")
                     existing_data_json["event_ids"] = sorted(
                         existing_data_json["event_ids"]
@@ -449,6 +449,136 @@ class SQLiteEventStore:
 
         return alert.model_copy(deep=True)
 
+    def update_alert_status(
+        self,
+        tenant_id: str,
+        alert_id: str,
+        new_status: str,
+        actor_id: str,
+        note: str,
+        updated_at: datetime | None = None,
+    ) -> SecurityAlert | None:
+        """Update an alert status and append an investigation audit record."""
+
+        allowed_statuses = {
+            "open",
+            "investigating",
+            "resolved",
+            "dismissed",
+        }
+
+        transitions = {
+            "open": {"investigating", "resolved", "dismissed"},
+            "investigating": {"open", "resolved", "dismissed"},
+            "resolved": {"open"},
+            "dismissed": {"open"},
+        }
+
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("Tenant ID cannot be empty")
+
+        if not isinstance(alert_id, str) or not alert_id.strip():
+            raise ValueError("Alert ID cannot be empty")
+
+        if not isinstance(new_status, str) or new_status not in allowed_statuses:
+            raise ValueError("Invalid alert status")
+
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise ValueError("Actor ID cannot be empty")
+
+        if actor_id != actor_id.strip() or len(actor_id) > 128:
+            raise ValueError("Invalid actor ID")
+
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError("Investigation note cannot be empty")
+
+        if note != note.strip() or len(note) > 1000:
+            raise ValueError("Invalid investigation note")
+
+        if updated_at is None:
+            updated_at = datetime.now(UTC)
+
+        if (
+            not isinstance(updated_at, datetime)
+            or updated_at.tzinfo is None
+            or updated_at.utcoffset().total_seconds() != 0
+        ):
+            raise ValueError("Updated timestamp must be UTC")
+
+        with closing(self._connect()) as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+
+                row = connection.execute(
+                    """
+                    SELECT status, created_at, updated_at
+                    FROM security_alerts
+                    WHERE tenant_id = ? AND alert_id = ?
+                    """,
+                    (tenant_id, alert_id),
+                ).fetchone()
+
+                if row is None:
+                    return None
+
+                previous_status = row["status"]
+                created_at = datetime.fromisoformat(row["created_at"])
+                previous_updated_at = datetime.fromisoformat(row["updated_at"])
+
+                if new_status not in transitions[previous_status]:
+                    raise ValueError(
+                        f"Invalid status transition: {previous_status} -> {new_status}"
+                    )
+
+                if updated_at < created_at or updated_at < previous_updated_at:
+                    raise ValueError(
+                        "Updated timestamp cannot precede alert timestamps"
+                    )
+
+                connection.execute(
+                    """
+                    UPDATE security_alerts
+                    SET status = ?, updated_at = ?
+                    WHERE tenant_id = ? AND alert_id = ?
+                    """,
+                    (
+                        new_status,
+                        updated_at.isoformat(),
+                        tenant_id,
+                        alert_id,
+                    ),
+                )
+
+                connection.execute(
+                    """
+                    INSERT INTO alert_audit_log (
+                        tenant_id,
+                        audit_id,
+                        alert_id,
+                        actor_id,
+                        action,
+                        previous_status,
+                        new_status,
+                        note,
+                        created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tenant_id,
+                        uuid4().hex,
+                        alert_id,
+                        actor_id,
+                        "status_changed",
+                        previous_status,
+                        new_status,
+                        note,
+                        updated_at.isoformat(),
+                    ),
+                )
+
+        return self.get_alert(tenant_id, alert_id)
+
     def get_alert(
         self,
         tenant_id: str,
@@ -496,7 +626,6 @@ class SQLiteEventStore:
         }
 
         alert = SecurityAlert.model_validate(alert_data)
-
         return alert.model_copy(deep=True)
 
     def list_events(

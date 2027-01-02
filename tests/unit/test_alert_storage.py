@@ -443,3 +443,130 @@ def test_audit_log_prevents_delete(tmp_path):
                 """,
                 ("bank-test-01", "audit-test-0002"),
             )
+
+
+def test_update_alert_status_to_investigating_creates_audit_record(tmp_path):
+    database_path = tmp_path / "status_update.db"
+    store = SQLiteEventStore(str(database_path))
+
+    event = make_event()
+    context = IngestionContext(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+    store.ingest(event, context)
+
+    store.create_alert(make_alert())
+
+    updated_at = datetime(2027, 1, 2, 9, 0, tzinfo=UTC)
+
+    result = store.update_alert_status(
+        tenant_id="bank-test-01",
+        alert_id="alert-test-0001",
+        new_status="investigating",
+        actor_id="analyst-001",
+        note="Analyst started investigating the alert",
+        updated_at=updated_at,
+    )
+
+    assert result is not None
+    assert result.status == "investigating"
+    assert result.updated_at == updated_at
+
+    with sqlite3.connect(database_path) as connection:
+        audit = connection.execute(
+            """
+            SELECT actor_id, action, previous_status, new_status, note
+            FROM alert_audit_log
+            WHERE tenant_id = ? AND alert_id = ?
+            """,
+            ("bank-test-01", "alert-test-0001"),
+        ).fetchone()
+
+    assert audit == (
+        "analyst-001",
+        "status_changed",
+        "open",
+        "investigating",
+        "Analyst started investigating the alert",
+    )
+
+
+def test_update_alert_status_rejects_invalid_transition(tmp_path):
+    database_path = tmp_path / "invalid_transition.db"
+    store = SQLiteEventStore(str(database_path))
+
+    event = make_event()
+    context = IngestionContext(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+    store.ingest(event, context)
+    store.create_alert(make_alert())
+
+    with pytest.raises(ValueError, match="Invalid status transition"):
+        store.update_alert_status(
+            tenant_id="bank-test-01",
+            alert_id="alert-test-0001",
+            new_status="open",
+            actor_id="analyst-001",
+            note="Attempting an invalid transition",
+        )
+
+    alert = store.get_alert("bank-test-01", "alert-test-0001")
+
+    assert alert is not None
+    assert alert.status == "open"
+
+    with sqlite3.connect(database_path) as connection:
+        audit_count = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM alert_audit_log
+            WHERE tenant_id = ? AND alert_id = ?
+            """,
+            ("bank-test-01", "alert-test-0001"),
+        ).fetchone()[0]
+
+    assert audit_count == 0
+
+
+def test_update_alert_status_prevents_cross_tenant_access(tmp_path):
+    database_path = tmp_path / "tenant_isolation.db"
+    store = SQLiteEventStore(str(database_path))
+
+    event = make_event()
+    context = IngestionContext(
+        tenant_id="bank-test-01",
+        source_id="synthetic-firewall-01",
+    )
+    store.ingest(event, context)
+    store.create_alert(make_alert())
+
+    result = store.update_alert_status(
+        tenant_id="bank-test-02",
+        alert_id="alert-test-0001",
+        new_status="investigating",
+        actor_id="analyst-002",
+        note="Cross-tenant access attempt",
+    )
+
+    assert result is None
+
+    original_alert = store.get_alert("bank-test-01", "alert-test-0001")
+    assert original_alert is not None
+    assert original_alert.status == "open"
+
+
+def test_update_alert_status_rejects_non_string_status(tmp_path):
+    database_path = tmp_path / "invalid_status.db"
+    store = SQLiteEventStore(str(database_path))
+
+    with pytest.raises(ValueError, match="Invalid alert status"):
+        store.update_alert_status(
+            tenant_id="bank-test-01",
+            alert_id="alert-test-0001",
+            new_status=["investigating"],
+            actor_id="analyst-001",
+            note="Testing invalid status type",
+        )
