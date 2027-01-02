@@ -52,7 +52,7 @@ def make_alert(
     )
 
 
-def test_fresh_database_uses_schema_version_two(tmp_path):
+def test_fresh_database_uses_schema_version_three(tmp_path):
     database_path = tmp_path / "fresh.db"
 
     SQLiteEventStore(str(database_path))
@@ -60,8 +60,8 @@ def test_fresh_database_uses_schema_version_two(tmp_path):
     with sqlite3.connect(database_path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert SCHEMA_VERSION == 2
-    assert version == 2
+    assert SCHEMA_VERSION == 3
+    assert version == 3
 
 
 def test_schema_v2_creates_required_tables(tmp_path):
@@ -90,7 +90,7 @@ def test_schema_v2_creates_required_tables(tmp_path):
     }.issubset(tables)
 
 
-def test_version_one_database_migrates_to_version_two(tmp_path):
+def test_version_one_database_migrates_to_version_three(tmp_path):
     database_path = tmp_path / "version_one.db"
 
     with sqlite3.connect(database_path) as connection:
@@ -112,7 +112,7 @@ def test_version_one_database_migrates_to_version_two(tmp_path):
     with sqlite3.connect(database_path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert version == 2
+    assert version == 3
 
 
 def test_version_one_migration_preserves_existing_events(tmp_path):
@@ -166,7 +166,7 @@ def test_version_one_migration_preserves_existing_events(tmp_path):
     assert stored_event[0] == original_event_json
 
 
-def test_reopening_version_two_database_preserves_schema(tmp_path):
+def test_reopening_version_three_database_preserves_schema(tmp_path):
     database_path = tmp_path / "reopen_v2.db"
 
     SQLiteEventStore(str(database_path))
@@ -175,7 +175,7 @@ def test_reopening_version_two_database_preserves_schema(tmp_path):
     with sqlite3.connect(database_path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert version == 2
+    assert version == 3
 
 
 def test_creating_identical_alert_twice_is_idempotent(tmp_path):
@@ -328,3 +328,118 @@ def test_get_alert_returns_independent_model_copy(tmp_path):
 
     assert second_retrieval is not None
     assert second_retrieval.title == "Suspicious firewall activity"
+
+
+def test_audit_log_prevents_update(tmp_path):
+    database_path = tmp_path / "audit_update.db"
+    store = SQLiteEventStore(str(database_path))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """
+            INSERT INTO alert_audit_log (
+                tenant_id,
+                audit_id,
+                alert_id,
+                actor_id,
+                action,
+                previous_status,
+                new_status,
+                note,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "bank-test-01",
+                "audit-test-0001",
+                "alert-test-0001",
+                "investigator-001",
+                "status_changed",
+                "open",
+                "investigating",
+                "Starting investigation",
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="Audit records cannot be modified",
+        ):
+            connection.execute(
+                """
+                UPDATE alert_audit_log
+                SET note = ?
+                WHERE tenant_id = ? AND audit_id = ?
+                """,
+                (
+                    "Tampered note",
+                    "bank-test-01",
+                    "audit-test-0001",
+                ),
+            )
+
+
+def test_audit_log_prevents_delete(tmp_path):
+    database_path = tmp_path / "audit_delete.db"
+    store = SQLiteEventStore(str(database_path))
+
+    store.ingest(
+        make_event(),
+        IngestionContext(
+            tenant_id="bank-test-01",
+            source_id="synthetic-firewall-01",
+        ),
+    )
+    store.create_alert(make_alert())
+
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """
+            INSERT INTO alert_audit_log (
+                tenant_id,
+                audit_id,
+                alert_id,
+                actor_id,
+                action,
+                previous_status,
+                new_status,
+                note,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "bank-test-01",
+                "audit-test-0002",
+                "alert-test-0001",
+                "investigator-001",
+                "status_changed",
+                "open",
+                "investigating",
+                "Starting investigation",
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="Audit records cannot be deleted",
+        ):
+            connection.execute(
+                """
+                DELETE FROM alert_audit_log
+                WHERE tenant_id = ? AND audit_id = ?
+                """,
+                ("bank-test-01", "audit-test-0002"),
+            )

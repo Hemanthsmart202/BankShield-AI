@@ -15,7 +15,7 @@ from bankshield.event_ingestion import (
 )
 from bankshield.event_schemas import SecurityEvent
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class SQLiteEventStore:
@@ -92,8 +92,14 @@ class SQLiteEventStore:
                 if current_version == 1:
                     self._migrate_v1_to_v2(connection)
                     connection.execute("PRAGMA user_version = 2")
+                    current_version = 2
 
-                elif current_version != SCHEMA_VERSION:
+                if current_version == 2:
+                    self._migrate_v2_to_v3(connection)
+                    connection.execute("PRAGMA user_version = 3")
+                    current_version = 3
+
+                if current_version != SCHEMA_VERSION:
                     raise RuntimeError(
                         f"Unsupported database schema version: {current_version}"
                     )
@@ -206,6 +212,29 @@ class SQLiteEventStore:
             """
             CREATE INDEX idx_detection_outbox_status_available
             ON detection_outbox (status, available_at)
+            """
+        )
+
+    def _migrate_v2_to_v3(self, connection: sqlite3.Connection) -> None:
+        """Protect investigation audit records from modification or deletion."""
+
+        connection.execute(
+            """
+            CREATE TRIGGER audit_log_prevent_update
+            BEFORE UPDATE ON alert_audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'Audit records cannot be modified');
+            END;
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TRIGGER audit_log_prevent_delete
+            BEFORE DELETE ON alert_audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'Audit records cannot be deleted');
+            END;
             """
         )
 
