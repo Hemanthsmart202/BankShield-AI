@@ -14,7 +14,7 @@ from bankshield.event_ingestion import (
 )
 from bankshield.event_schemas import SecurityEvent
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class SQLiteEventStore:
@@ -43,10 +43,10 @@ class SQLiteEventStore:
             )
 
         self._initialise_database()
-
         os.chmod(self.database_path, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
+        """Open a configured SQLite database connection."""
         connection = sqlite3.connect(
             self.database_path,
             timeout=10,
@@ -85,13 +85,128 @@ class SQLiteEventStore:
                         )
                         """
                     )
+                    connection.execute("PRAGMA user_version = 1")
+                    current_version = 1
 
-                    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                if current_version == 1:
+                    self._migrate_v1_to_v2(connection)
+                    connection.execute("PRAGMA user_version = 2")
 
                 elif current_version != SCHEMA_VERSION:
                     raise RuntimeError(
                         f"Unsupported database schema version: {current_version}"
                     )
+
+    def _migrate_v1_to_v2(self, connection: sqlite3.Connection) -> None:
+        """Create alert investigation and detection processing tables."""
+
+        connection.execute(
+            """
+            CREATE TABLE security_alerts (
+                tenant_id TEXT NOT NULL,
+                alert_id TEXT NOT NULL,
+                schema_version TEXT NOT NULL CHECK (schema_version = '1.0'),
+                rule_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                severity TEXT NOT NULL CHECK (
+                    severity IN (
+                        'informational', 'low', 'medium', 'high', 'critical'
+                    )
+                ),
+                confidence REAL NOT NULL CHECK (
+                    confidence >= 0.0 AND confidence <= 1.0
+                ),
+                status TEXT NOT NULL CHECK (
+                    status IN ('open', 'investigating', 'resolved', 'dismissed')
+                ),
+                evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, alert_id)
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TABLE alert_events (
+                tenant_id TEXT NOT NULL,
+                alert_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, alert_id, event_id),
+                FOREIGN KEY (tenant_id, alert_id)
+                    REFERENCES security_alerts (tenant_id, alert_id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY (tenant_id, event_id)
+                    REFERENCES security_events (tenant_id, event_id)
+                    ON DELETE RESTRICT
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TABLE alert_audit_log (
+                tenant_id TEXT NOT NULL,
+                audit_id TEXT NOT NULL,
+                alert_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                previous_status TEXT,
+                new_status TEXT,
+                note TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, audit_id),
+                FOREIGN KEY (tenant_id, alert_id)
+                    REFERENCES security_alerts (tenant_id, alert_id)
+                    ON DELETE RESTRICT
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TABLE detection_outbox (
+                tenant_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (
+                    status IN ('pending', 'processing', 'completed', 'failed')
+                ),
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                available_at TEXT NOT NULL,
+                locked_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, event_id),
+                FOREIGN KEY (tenant_id, event_id)
+                    REFERENCES security_events (tenant_id, event_id)
+                    ON DELETE RESTRICT
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX idx_security_alerts_tenant_status_created
+            ON security_alerts (tenant_id, status, created_at)
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX idx_alert_events_tenant_event
+            ON alert_events (tenant_id, event_id)
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX idx_detection_outbox_status_available
+            ON detection_outbox (status, available_at)
+            """
+        )
 
     def ingest(
         self,
